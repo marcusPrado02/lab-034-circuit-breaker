@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/breaker-core"]
+
+[workspace.package]
+version ="0.1.0"
+edition="2024"
+rust-version="1.89"
+license="MIT"
+repository="https://github.com/marcusPrado02/lab-034-circuit-breaker"
+
+[workspace.lints.rust]
+unsafe_code="forbid"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+
