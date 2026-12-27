@@ -6,5 +6,7 @@
 //! timestamps.
 //!
 mod config;
+mod types;
 
 pub use config::{Config, ConfigError};
+pub use types::{Outcome, Permit, Phase, Reason, Rejected, Transition};
