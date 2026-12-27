@@ -177,6 +177,46 @@ impl Window {
         bucket.counts.record(failed, slow);
     }
 
+    /// Sum of the buckets among the last `n` epochs ending at `now`.
+    ///
+    /// EN — Stale buckets are skipped, not cleared: that is lazy expiry. The
+    /// loop always walks the whole ring, a fixed O(n) cost however long the
+    /// silence was, and after 5 minutes without traffic it returns zero
+    /// without a single write.
+    ///
+    /// PT — Baldes velhos são pulados, não limpos: isso é expiração
+    /// preguiçosa. O laço sempre percorre o anel inteiro, um custo fixo O(n)
+    /// não importa quanto durou o silêncio, e depois de 5 minutos sem
+    /// tráfego devolve zero sem uma única escrita.
+    pub(crate) fn counts(&self, now: Duration) -> Counts {
+        let current = self.epoch(now);
+        let n = self.buckets.len() as u64;
+        let mut sum = Counts::default();
+
+        for b in &self.buckets {
+            // EN: `b.epoch <= current` guards the u64 subtraction (it would
+            // underflow) and skips buckets written "in the future" relative
+            // to this query. `< n`, not `<= n`: with `<=` the window would
+            // hold n + 1 buckets.
+            // PT: `b.epoch <= current` protege a subtração de u64 (ela daria
+            // underflow) e pula baldes gravados "no futuro" em relação a esta
+            // consulta. `< n`, não `<= n`: com `<=` a janela teria n + 1
+            // baldes.
+            if b.epoch <= current && current - b.epoch < n {
+                sum.add(b.counts);
+            }
+        }
+        sum
+    }
+
+    /// EN: forgets every call. Used when the breaker goes back to Closed, so
+    /// the failures that opened it do not count against the fresh start.
+    /// PT: esquece todas as chamadas. Usado quando o breaker volta a Closed,
+    /// para as falhas que o abriram não contarem contra o recomeço.
+    pub(crate) fn reset(&mut self) {
+        self.buckets.fill(Bucket::default());
+    }
+
     // EN: test-only view of one slot, as (epoch, counts).
     // PT: visão de um slot só para testes, como (época, contagens).
     #[cfg(test)]
@@ -260,10 +300,76 @@ mod tests {
                 Counts {
                     total: 1,
                     failed: 0,
-                    slow: 0
+                    slow: 0,
                 }
             )
         );
+    }
+
+    // EN: epochs 0, 5 and 9 recorded. At t=9.9 all three are inside; at
+    // t=10.0 epoch 0 is out (10 - 0 = 10, not < 10); at t=15.0 epoch 5 is
+    // out too (15 - 5 = 10). Changing `< n` to `<= n` fails the t=10.0 check
+    // with total: 3.
+    // PT: épocas 0, 5 e 9 gravadas. Em t=9,9 as três estão dentro; em t=10,0
+    // a época 0 sai (10 - 0 = 10, não < 10); em t=15,0 a época 5 também sai
+    // (15 - 5 = 10). Trocar `< n` por `<= n` faz a checagem de t=10,0 falhar
+    // com total: 3.
+    #[test]
+    fn counts_sums_only_buckets_inside_the_window() {
+        let mut w = Window::new(Duration::from_secs(1), 10);
+        w.record(secs(0.5), true, false);
+        w.record(secs(5.5), false, false);
+        w.record(secs(9.5), true, true);
+
+        assert_eq!(
+            w.counts(secs(9.9)),
+            Counts {
+                total: 3,
+                failed: 2,
+                slow: 1
+            }
+        );
+        assert_eq!(
+            w.counts(secs(10.0)),
+            Counts {
+                total: 2,
+                failed: 1,
+                slow: 1
+            }
+        );
+        assert_eq!(
+            w.counts(secs(15.0)),
+            Counts {
+                total: 1,
+                failed: 1,
+                slow: 1
+            }
+        );
+    }
+
+    // EN: a full ring, then 5 minutes of silence: at t=305 every epoch is at
+    // most 9, and 305 - 9 = 296 >= 10, so nothing is summed. No cleanup ran.
+    // PT: um anel cheio, depois 5 minutos de silêncio: em t=305 toda época é
+    // no máximo 9, e 305 - 9 = 296 >= 10, então nada é somado. Nenhuma
+    // limpeza rodou.
+    #[test]
+    fn long_silence_expires_everything_without_cleanup() {
+        let mut w = Window::new(Duration::from_secs(1), 10);
+        for i in 0..10 {
+            w.record(secs(f64::from(i) + 0.5), true, false);
+        }
+        assert_eq!(w.counts(secs(9.9)).total, 10);
+        assert_eq!(w.counts(secs(305.0)), Counts::default());
+    }
+
+    // EN: after reset, even a query inside the same epoch sees nothing.
+    // PT: depois do reset, até uma consulta na mesma época não vê nada.
+    #[test]
+    fn reset_empties_the_window() {
+        let mut w = Window::new(Duration::from_secs(1), 10);
+        w.record(secs(3.0), true, false);
+        w.reset();
+        assert_eq!(w.counts(secs(3.5)), Counts::default());
     }
 
     // EN: an empty tally must not divide by zero.
