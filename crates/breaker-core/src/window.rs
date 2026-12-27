@@ -427,4 +427,119 @@ mod tests {
             }
         );
     }
+
+    /// Deliberately dumb model of the SAME specification as `Window`.
+    ///
+    /// EN — Keeps every event and filters by epoch on every query: correct
+    /// by inspection, and useless in production (memory grows forever). It
+    /// filters by epoch, not by "now - t < window": the ring implements "the
+    /// last n epochs", and a millisecond-based oracle would disagree with it
+    /// at almost every instant, tempting a "fix" that breaks the ring.
+    ///
+    /// PT — Guarda todo evento e filtra por época a cada consulta: correto
+    /// por inspeção, e inútil em produção (a memória cresce para sempre).
+    /// Filtra por época, não por "now - t < janela": o anel implementa "as
+    /// últimas n épocas", e um oráculo em milissegundos discordaria dele em
+    /// quase todo instante, tentando a um "conserto" que estraga o anel.
+    struct Naive {
+        width: Duration,
+        n: u64,
+        events: Vec<(Duration, bool, bool)>,
+    }
+
+    impl Naive {
+        fn record(&mut self, at: Duration, failed: bool, slow: bool) {
+            self.events.push((at, failed, slow));
+        }
+
+        fn counts(&self, now: Duration) -> Counts {
+            let epoch = |t: Duration| (t.as_nanos() / self.width.as_nanos()) as u64;
+            let current = epoch(now);
+            let mut c = Counts::default();
+            for &(at, failed, slow) in &self.events {
+                let e = epoch(at);
+                if e <= current && current - e < self.n {
+                    c.record(failed, slow);
+                }
+            }
+            c
+        }
+    }
+
+    /// EN: xorshift64: tiny, deterministic and dependency-free. The same seed
+    /// always yields the same sequence, so any failure can be replayed.
+    /// PT: xorshift64: pequeno, determinístico e sem dependências. A mesma
+    /// seed sempre gera a mesma sequência, então qualquer falha pode ser
+    /// reproduzida.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        // EN: a number in 0..bound. The modulo bias is irrelevant for a test.
+        // PT: um número em 0..bound. O viés do módulo não importa num teste.
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    // EN: the M1 gate. 10 000 random steps, about 70% records and 30%
+    // queries, comparing the ring with the naive model after every query.
+    // 250 ms x 8 buckets keeps laps frequent. WINDOW_SEED overrides the seed;
+    // the failure message prints it so a red run can be replayed. Planting
+    // `if false` in place of the lap reset makes it diverge within a few
+    // steps.
+    // PT: o portão do M1. 10 000 passos aleatórios, cerca de 70% gravações e
+    // 30% consultas, comparando o anel com o modelo ingênuo a cada consulta.
+    // 250 ms x 8 baldes deixa as voltas frequentes. WINDOW_SEED troca a seed;
+    // a mensagem de falha a imprime para uma execução vermelha poder ser
+    // repetida. Plantar `if false` no lugar da zeragem por volta faz o teste
+    // divergir em poucos passos.
+    #[test]
+    fn ring_matches_naive_reference() {
+        let seed: u64 = std::env::var("WINDOW_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0x2026_1015);
+        let mut rng = XorShift(seed);
+
+        let width = Duration::from_millis(250);
+        let n = 8;
+        let mut ring = Window::new(width, n);
+        let mut naive = Naive {
+            width,
+            n: n as u64,
+            events: Vec::new(),
+        };
+        let mut now = Duration::ZERO;
+
+        for step in 0..10_000 {
+            // Time moves forward by 0..=600ms: sometimes within a bucket,
+            // sometimes skipping several, sometimes lapping the ring.
+            // PT: o tempo avança 0..=600 ms: às vezes dentro de um balde, às
+            // vezes pulando vários, às vezes dando a volta no anel.
+            now += Duration::from_millis(rng.below(601));
+
+            if rng.below(10) < 7 {
+                let failed = rng.below(2) == 0;
+                let slow = rng.below(4) == 0;
+                ring.record(now, failed, slow);
+                naive.record(now, failed, slow);
+            } else {
+                let got = ring.counts(now);
+                let want = naive.counts(now);
+                assert_eq!(
+                    got, want,
+                    "diverged at step {step}, now = {now:?}; rerun with WINDOW_SEED={seed}"
+                );
+            }
+        }
+    }
 }
