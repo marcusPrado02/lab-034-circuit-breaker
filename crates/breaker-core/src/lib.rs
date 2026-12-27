@@ -7,6 +7,8 @@
 //!
 mod config;
 mod types;
+mod window;
 
 pub use config::{Config, ConfigError};
 pub use types::{Outcome, Permit, Phase, Reason, Rejected, Transition};
+pub use window::Counts;
