@@ -139,8 +139,23 @@ impl Breaker {
         match &mut self.state {
             State::Closed => {}
             State::HalfOpen { admitted, .. } => {
-                // EN: no limit yet; the cap on probes comes next.
-                // PT: ainda sem limite; o teto de sondas vem a seguir.
+                // EN: check and increment in ONE `&mut` call: this is the
+                // atomic admission that keeps a thundering herd off a
+                // recovering downstream, so the shell must call it under a
+                // single lock. Reading `self.cfg` and writing `self.rejected`
+                // compile here because the borrow is of the `state` field
+                // only, and the borrow checker tracks fields separately.
+                // PT: checar e incrementar numa ÚNICA chamada `&mut`: é a
+                // admissão atômica que segura a manada longe de um serviço
+                // que está se recuperando, então a casca precisa chamar isto
+                // sob um único lock. Ler `self.cfg` e escrever
+                // `self.rejected` compila aqui porque o empréstimo é só do
+                // campo `state`, e o borrow checker rastreia campos
+                // separadamente.
+                if *admitted >= self.cfg.permitted_in_half_open {
+                    self.rejected += 1;
+                    return (Err(Rejected::HalfOpenFull), transition);
+                }
                 *admitted += 1;
             }
             State::Open { .. } => unreachable!("open was resolved above"),
@@ -199,7 +214,7 @@ impl Breaker {
         }
     }
 
-    /// Reports how an admitted call ended, at `now`. Closed-only for now.
+    /// Reports how an admitted call ended, at `now`.
     ///
     /// EN — Slowness is measured here, from the permit's own `started`, not
     /// by the caller: the breaker decides what "slow" means. `>=` makes a
@@ -225,9 +240,41 @@ impl Breaker {
                 self.window.record(now, failed, slow);
                 self.evaluate_closed(now)
             }
-            // EN: half-open probes arrive in a later task; open admits nothing.
-            // PT: as sondas do half-open chegam numa tarefa seguinte; open não admite nada.
-            State::HalfOpen { .. } | State::Open { .. } => None,
+            // EN: probes have their own counter. Mixing them into the closed
+            // window would let a few probes dilute or inflate the rate the
+            // next closed phase starts from. The decision waits for all N
+            // to complete (`probes.total`, not `admitted`): deciding on
+            // admission would judge while probes are still in flight.
+            // PT: as sondas têm contador próprio. Misturá-las na janela do
+            // closed deixaria poucas sondas diluírem ou inflarem a taxa de
+            // onde a próxima fase closed parte. A decisão espera as N
+            // terminarem (`probes.total`, não `admitted`): decidir na
+            // admissão julgaria com sondas ainda em voo.
+            State::HalfOpen { probes, .. } => {
+                probes.record(failed, slow);
+                if probes.total < self.cfg.permitted_in_half_open {
+                    return None;
+                }
+                // EN: copying (`Counts` is Copy) ends the use of `probes`,
+                // so the `&mut self.state` borrow is released before
+                // `self.enter` takes `&mut self`.
+                // PT: copiar (`Counts` é Copy) encerra o uso de `probes`,
+                // então o empréstimo de `&mut self.state` é liberado antes
+                // de `self.enter` pegar `&mut self`.
+                let p = *probes;
+                let unhealthy = p.failure_rate() >= self.cfg.failure_rate_threshold
+                    || p.slow_rate() >= self.cfg.slow_call_rate_threshold;
+                Some(if unhealthy {
+                    self.enter(Phase::Open, now, Reason::ProbesUnhealthy)
+                } else {
+                    self.enter(Phase::Closed, now, Reason::ProbesHealthy)
+                })
+            }
+            // EN: open never issues permits of its own generation, so a
+            // result arriving here belongs to an older phase.
+            // PT: open nunca emite permissões da própria geração, então um
+            // resultado que chega aqui pertence a uma fase anterior.
+            State::Open { .. } => None,
         }
     }
 
@@ -523,5 +570,115 @@ mod tests {
         assert_eq!(permit.generation(), 2);
         assert_eq!(b.phase(), Phase::HalfOpen);
         b.on_cancel(permit);
+    }
+
+    /// Opened breaker, moved to half-open by an acquire at 5310ms.
+    /// Returns the breaker and the first probe permit.
+    ///
+    /// PT: breaker aberto, levado a half-open por um acquire em 5310ms.
+    /// Devolve o breaker e a permissão da primeira sonda.
+    pub(crate) fn half_open() -> (Breaker, Permit) {
+        let mut b = opened();
+        let (res, _) = b.try_acquire(ms(5310));
+        (b, res.unwrap())
+    }
+
+    #[test]
+    fn half_open_admits_exactly_n_probes() {
+        let (mut b, p1) = half_open();
+        let (res, _) = b.try_acquire(ms(5320));
+        let p2 = res.expect("second probe fits");
+        // EN: N = 2 and both slots are taken, so the third is refused.
+        // PT: N = 2 e as duas vagas estão ocupadas, então a terceira é recusada.
+        let (res, _) = b.try_acquire(ms(5330));
+        assert_eq!(res, Err(Rejected::HalfOpenFull));
+        assert_eq!(b.snapshot(ms(5330)).half_open_in_flight, 2);
+        assert_eq!(
+            b.snapshot(ms(5330)).rejected,
+            1,
+            "HalfOpenFull counts as a rejection"
+        );
+        b.on_cancel(p1);
+        b.on_cancel(p2);
+    }
+
+    #[test]
+    fn healthy_probes_close_and_reset_the_window() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+
+        assert_eq!(
+            b.on_result(p1, S, ms(5400)),
+            None,
+            "decides only after all N complete"
+        );
+        // EN: the 4 failures that opened the circuit (epoch 0) are still
+        // inside the 10s window at 5400ms. A probe must not be added to them.
+        // PT: as 4 falhas que abriram o circuito (época 0) ainda estão na
+        // janela de 10s em 5400ms. Uma sonda não pode ser somada a elas.
+        assert_eq!(
+            b.snapshot(ms(5400)).window,
+            Counts {
+                total: 4,
+                failed: 4,
+                slow: 0
+            }
+        );
+        let tr = b.on_result(p2, S, ms(5410)).expect("second probe decides");
+
+        assert_eq!(
+            (tr.from, tr.to, tr.reason),
+            (Phase::HalfOpen, Phase::Closed, Reason::ProbesHealthy)
+        );
+        assert_eq!(b.snapshot(ms(5410)).window, Counts::default());
+    }
+
+    #[test]
+    fn unhealthy_probes_reopen() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+
+        assert_eq!(b.on_result(p1, F, ms(5400)), None);
+        // EN: 1 of 2 failed = 50%, and `>=` 50% reopens.
+        // PT: 1 de 2 falhou = 50%, e `>=` 50% reabre.
+        let tr = b.on_result(p2, S, ms(5410)).unwrap();
+
+        assert_eq!((tr.to, tr.reason), (Phase::Open, Reason::ProbesUnhealthy));
+        // EN: a fresh full wait, counted from the reopening.
+        // PT: uma espera inteira nova, contada a partir da reabertura.
+        assert_eq!(b.snapshot(ms(5410)).retry_after, Some(ms(5000)));
+    }
+
+    #[test]
+    fn slow_probes_reopen() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+        // EN: started at 5310, took exactly 1000ms: slow. Results may come
+        // back out of order; only the permit's own `started` matters.
+        // PT: começou em 5310, levou exatamente 1000ms: lenta. Os resultados
+        // podem voltar fora de ordem; só o `started` da permissão importa.
+        b.on_result(p1, S, ms(6310));
+        let tr = b.on_result(p2, S, ms(5400)).unwrap();
+        assert_eq!(tr.to, Phase::Open);
+    }
+
+    #[test]
+    fn closing_starts_from_a_clean_window() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+
+        b.on_result(p1, S, ms(5400));
+        b.on_result(p2, S, ms(5410));
+        // EN: the 4 failures that opened the circuit are still inside a 10s
+        // window at t = 6s. Only the reset in `enter(Closed)` keeps them from
+        // reopening it: the next 3 failures alone are below minimum_calls.
+        // PT: as 4 falhas que abriram o circuito ainda estão numa janela de
+        // 10s em t = 6s. Só o reset no `enter(Closed)` impede que elas o
+        // reabram: as 3 falhas seguintes sozinhas ficam abaixo de
+        // minimum_calls.
+        for i in 0..3 {
+            call(&mut b, 6000 + i * 10, 5, F);
+        }
+        assert_eq!(b.phase(), Phase::Closed);
     }
 }
