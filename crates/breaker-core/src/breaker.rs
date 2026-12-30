@@ -152,6 +152,107 @@ impl Breaker {
             started: now,
         }
     }
+
+    /// Reports how an admitted call ended, at `now`. Closed-only for now.
+    ///
+    /// EN — Slowness is measured here, from the permit's own `started`, not
+    /// by the caller: the breaker decides what "slow" means. `>=` makes a
+    /// call that takes exactly `slow_call_duration` count as slow. A call can
+    /// be failed and slow at the same time; both are recorded.
+    ///
+    /// PT — A lentidão é medida aqui, a partir do `started` da própria
+    /// permissão, e não pelo chamador: quem decide o que é "lento" é o
+    /// breaker. O `>=` faz uma chamada que dura exatamente
+    /// `slow_call_duration` contar como lenta. Uma chamada pode ser falha e
+    /// lenta ao mesmo tempo; as duas coisas são registradas.
+    pub fn on_result(
+        &mut self,
+        permit: Permit,
+        outcome: Outcome,
+        now: Duration,
+    ) -> Option<Transition> {
+        let slow = now.saturating_sub(permit.started) >= self.cfg.slow_call_duration;
+        let failed = outcome == Outcome::Failure;
+
+        match &mut self.state {
+            State::Closed => {
+                self.window.record(now, failed, slow);
+                self.evaluate_closed(now)
+            }
+            // EN: half-open probes arrive in a later task; open admits nothing.
+            // PT: as sondas do half-open chegam numa tarefa seguinte; open não admite nada.
+            State::HalfOpen { .. } | State::Open { .. } => None,
+        }
+    }
+
+    /// Opens the circuit if the window holds enough calls and a rate crossed
+    /// its threshold.
+    ///
+    /// EN — Below `minimum_calls` there is no decision at all: three failures
+    /// right after a deploy are a cold start, not evidence. Failure is checked
+    /// before slowness, so it names the reason when both cross; the rate that
+    /// crossed travels in the `Reason` for observers.
+    ///
+    /// PT — Abaixo de `minimum_calls` não há decisão nenhuma: três falhas logo
+    /// depois de um deploy são aquecimento, não evidência. A falha é checada
+    /// antes da lentidão, então ela dá o motivo quando as duas cruzam; a taxa
+    /// que cruzou vai no `Reason` para quem observa.
+    fn evaluate_closed(&mut self, now: Duration) -> Option<Transition> {
+        let c = self.window.counts(now);
+        if c.total < self.cfg.minimum_calls {
+            return None;
+        }
+        if c.failure_rate() >= self.cfg.failure_rate_threshold {
+            return Some(self.enter(Phase::Open, now, Reason::FailureRate(c.failure_rate())));
+        }
+        if c.slow_rate() >= self.cfg.slow_call_rate_threshold {
+            return Some(self.enter(Phase::Open, now, Reason::SlowCallRate(c.slow_rate())));
+        }
+        None
+    }
+
+    /// The only place a phase changes.
+    ///
+    /// EN — Three things must happen together on every transition: the
+    /// generation goes up, so permits from the previous phase become stale;
+    /// `since` is stamped; and the window is cleared when closing. Writing
+    /// `self.state = ...` anywhere else would one day forget the generation.
+    /// The returned `Transition` carries the NEW generation.
+    ///
+    /// PT — Três coisas precisam acontecer juntas a cada transição: a geração
+    /// sobe, para as permissões da fase anterior ficarem velhas; `since` é
+    /// carimbado; e a janela é zerada ao fechar. Escrever `self.state = ...`
+    /// em qualquer outro lugar um dia esqueceria a geração. A `Transition`
+    /// devolvida leva a geração NOVA.
+    fn enter(&mut self, to: Phase, now: Duration, reason: Reason) -> Transition {
+        let from = self.phase();
+        self.state = match to {
+            Phase::Closed => {
+                // EN: a recovered downstream starts clean; old failures must
+                // not reopen it on the next call.
+                // PT: um downstream recuperado recomeça limpo; falhas antigas
+                // não podem reabri-lo na próxima chamada.
+                self.window.reset();
+                State::Closed
+            }
+            Phase::Open => State::Open {
+                until: now + self.cfg.wait_in_open,
+            },
+            Phase::HalfOpen => State::HalfOpen {
+                admitted: 0,
+                probes: Counts::default(),
+            },
+        };
+        self.generation += 1;
+        self.since = now;
+        Transition {
+            from,
+            to,
+            at: now,
+            generation: self.generation,
+            reason,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +321,100 @@ mod tests {
         // EN: without this, #[must_use] on Permit warns, and -D warnings fails.
         // PT: sem isto, o #[must_use] do Permit avisa, e -D warnings falha.
         b.on_cancel(permit);
+    }
+
+    /// Runs one complete call: admitted at `at`, finished `took` later.
+    /// Returns (transition on acquire, transition on result).
+    pub(crate) fn call(
+        b: &mut Breaker,
+        at: u64,
+        took: u64,
+        outcome: Outcome,
+    ) -> (Option<Transition>, Option<Transition>) {
+        let (res, on_acquire) = b.try_acquire(ms(at));
+        let permit = res.unwrap_or_else(|r| panic!("call at {at}ms rejected: {r:?}"));
+        let on_result = b.on_result(permit, outcome, ms(at + took));
+        (on_acquire, on_result)
+    }
+
+    // EN: one-letter outcomes keep the call tables readable.
+    // PT: resultados de uma letra deixam as tabelas de chamadas legíveis.
+    use Outcome::{Failure as F, Success as S};
+
+    #[test]
+    // EN: 3 of 3 failed is 100 %, but 3 < minimum_calls, so no decision.
+    // PT: 3 de 3 falharam é 100 %, mas 3 < minimum_calls, então não decide.
+    fn below_minimum_calls_never_opens() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        for i in 0..3 {
+            assert_eq!(call(&mut b, i * 100, 10, F).1, None, "call {i}");
+        }
+        assert_eq!(b.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn opens_when_failure_rate_reaches_threshold() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        call(&mut b, 0, 10, S);
+        call(&mut b, 100, 10, S);
+        call(&mut b, 200, 10, F);
+        // EN: 2 of 4 = 50 %, and the threshold is inclusive.
+        // PT: 2 de 4 = 50 %, e o limiar é inclusivo.
+        let (_, tr) = call(&mut b, 300, 10, F);
+
+        assert_eq!(
+            tr,
+            Some(Transition {
+                from: Phase::Closed,
+                to: Phase::Open,
+                at: ms(310),
+                generation: 1,
+                reason: Reason::FailureRate(50.0),
+            })
+        );
+        assert_eq!(b.phase(), Phase::Open);
+    }
+
+    #[test]
+    fn stays_closed_below_threshold() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        for (i, o) in [S, S, S, F].into_iter().enumerate() {
+            // EN: 1 of 4 = 25 %.
+            // PT: 1 de 4 = 25 %.
+            call(&mut b, i as u64 * 100, 10, o);
+        }
+        assert_eq!(b.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn opens_on_slow_calls_even_when_all_succeed() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        call(&mut b, 0, 10, S);
+        call(&mut b, 100, 10, S);
+        // EN: exactly slow_call_duration counts as slow (>=).
+        // PT: exatamente slow_call_duration conta como lenta (>=).
+        call(&mut b, 200, 1000, S);
+        let (_, tr) = call(&mut b, 300, 1500, S);
+
+        let tr = tr.expect("must open on slow rate");
+        assert_eq!(tr.reason, Reason::SlowCallRate(50.0));
+        // EN: the transition happens when the result arrives (300 + 1500),
+        // not when the call was admitted.
+        // PT: a transição acontece quando o resultado chega (300 + 1500), e
+        // não quando a chamada foi admitida.
+        assert_eq!(tr.at, ms(1800));
+    }
+
+    #[test]
+    fn failure_rate_wins_when_both_cross() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        for i in 0..4 {
+            // EN: every call is failed AND slow; failure must win.
+            // PT: toda chamada é falha E lenta; a falha precisa ganhar.
+            let (_, tr) = call(&mut b, i * 100, 2000, F);
+            if i == 3 {
+                assert_eq!(tr.unwrap().reason, Reason::FailureRate(100.0));
+            }
+        }
     }
 }
