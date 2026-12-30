@@ -88,7 +88,17 @@ impl Breaker {
         }
     }
 
-    /// Asks to make a call at `now`. Closed-only for now.
+    /// Asks to make a call at `now`.
+    ///
+    /// EN — Half-open is entered lazily: there is no timer, and the first
+    /// caller at or after the deadline triggers the transition and is
+    /// admitted as the first probe. While open, the caller gets
+    /// `retry_after` so it can decide whether to wait or fall back.
+    ///
+    /// PT — O half-open começa de forma preguiçosa: não há timer, e o
+    /// primeiro chamador no prazo ou depois dele dispara a transição e é
+    /// admitido como primeira sonda. Enquanto open, o chamador recebe
+    /// `retry_after` para decidir se espera ou usa um plano B.
     ///
     /// EN — Returns a tuple instead of queueing transitions inside: the
     /// caller sees any transition at the same point it gets the permit, and
@@ -100,7 +110,43 @@ impl Breaker {
     /// ignorá-la exige escrever `_` de propósito. O núcleo devolve efeitos;
     /// a casca async decide o que fazer com eles.
     pub fn try_acquire(&mut self, now: Duration) -> (Result<Permit, Rejected>, Option<Transition>) {
-        (Ok(self.permit(now)), None)
+        let mut transition = None;
+        // EN: no `&` on purpose. `until` is a Copy `Duration`, so the
+        // pattern copies it and does not borrow `self.state`; that is what
+        // lets `self.enter(...)` take `&mut self` two lines below.
+        // PT: sem `&` de propósito. `until` é um `Duration` Copy, então o
+        // padrão o copia e não empresta `self.state`; é isso que deixa o
+        // `self.enter(...)` pegar `&mut self` duas linhas abaixo.
+        if let State::Open { until } = self.state {
+            // EN: strict `<`: at exactly `until` the wait is over.
+            // PT: `<` estrito: exatamente em `until` a espera acabou.
+            if now < until {
+                self.rejected += 1;
+                return (
+                    Err(Rejected::Open {
+                        retry_after: until - now,
+                    }),
+                    None,
+                );
+            }
+            // EN: the generation goes up here, so this caller's permit
+            // already belongs to the half-open phase.
+            // PT: a geração sobe aqui, então a permissão deste chamador já
+            // pertence à fase half-open.
+            transition = Some(self.enter(Phase::HalfOpen, now, Reason::WaitElapsed));
+        }
+
+        match &mut self.state {
+            State::Closed => {}
+            State::HalfOpen { admitted, .. } => {
+                // EN: no limit yet; the cap on probes comes next.
+                // PT: ainda sem limite; o teto de sondas vem a seguir.
+                *admitted += 1;
+            }
+            State::Open { .. } => unreachable!("open was resolved above"),
+        }
+
+        (Ok(self.permit(now)), transition)
     }
 
     /// Hands back a permit without a result. Still a no-op.
@@ -416,5 +462,66 @@ mod tests {
                 assert_eq!(tr.unwrap().reason, Reason::FailureRate(100.0));
             }
         }
+    }
+
+    /// EN: drives a fresh breaker to Open at t = 310 ms (until = 5310 ms).
+    /// PT: leva um breaker novo a Open em t = 310 ms (until = 5310 ms).
+    pub(crate) fn opened() -> Breaker {
+        let mut b = Breaker::new(cfg()).unwrap();
+        for i in 0..4 {
+            call(&mut b, i * 100, 10, F);
+        }
+        assert_eq!(b.phase(), Phase::Open);
+        b
+    }
+
+    #[test]
+    fn open_rejects_with_time_left() {
+        let mut b = opened();
+        let (res, tr) = b.try_acquire(ms(2310));
+        assert_eq!(
+            res,
+            Err(Rejected::Open {
+                retry_after: ms(3000)
+            })
+        );
+        assert_eq!(tr, None);
+        assert_eq!(b.snapshot(ms(2310)).rejected, 1);
+        assert_eq!(b.snapshot(ms(2310)).retry_after, Some(ms(3000)));
+    }
+
+    #[test]
+    // EN: the smallest step Duration can express pins the boundary at `<`.
+    // PT: o menor passo que Duration expressa fixa a borda no `<`.
+    fn open_still_rejects_one_nanosecond_before_deadline() {
+        let mut b = opened();
+        let just_before = ms(5310) - Duration::from_nanos(1);
+        assert!(matches!(
+            b.try_acquire(just_before).0,
+            Err(Rejected::Open { .. })
+        ));
+    }
+
+    #[test]
+    fn first_acquire_after_deadline_moves_to_half_open_and_is_admitted() {
+        let mut b = opened();
+        let (res, tr) = b.try_acquire(ms(5310));
+
+        assert_eq!(
+            tr,
+            Some(Transition {
+                from: Phase::Open,
+                to: Phase::HalfOpen,
+                at: ms(5310),
+                generation: 2,
+                reason: Reason::WaitElapsed,
+            })
+        );
+        // EN: generation 2: 0 closed, 1 open, 2 half-open.
+        // PT: geração 2: 0 closed, 1 open, 2 half-open.
+        let permit = res.expect("the probe that triggered half-open is admitted");
+        assert_eq!(permit.generation(), 2);
+        assert_eq!(b.phase(), Phase::HalfOpen);
+        b.on_cancel(permit);
     }
 }
