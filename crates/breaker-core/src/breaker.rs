@@ -164,16 +164,45 @@ impl Breaker {
         (Ok(self.permit(now)), transition)
     }
 
-    /// Hands back a permit without a result. Still a no-op.
+    /// Hands back a permit whose call never completed; in async Rust, a
+    /// dropped future. Records nothing; only frees a half-open slot.
     ///
     /// EN — Taking `Permit` by value consumes it: after this call it cannot
     /// be used again, which is the "exactly once" rule enforced by the type.
+    /// A cancel is not a failure: it is the caller giving up (closed tab,
+    /// upstream deadline, a `select!` branch lost), not evidence about the
+    /// downstream. Counting it would let an impatient client open the
+    /// circuit in front of a healthy service.
     ///
     /// PT — Receber `Permit` por valor o consome: depois desta chamada ele
     /// não pode ser usado de novo, que é a regra "exatamente uma vez"
-    /// garantida pelo tipo.
+    /// garantida pelo tipo. Cancelar não é falha: é quem chama desistindo
+    /// (aba fechada, deadline de cima, um ramo de `select!` perdido), não
+    /// evidência sobre o serviço de baixo. Contar isso deixaria um cliente
+    /// impaciente abrir o circuito na frente de um serviço saudável.
     pub fn on_cancel(&mut self, permit: Permit) {
-        let _ = permit;
+        // EN: a stale permit's slot belonged to a phase that is gone; freeing
+        // it now would hand an extra slot to the current half-open.
+        // PT: a vaga de uma permissão vencida era de uma fase que já acabou;
+        // liberá-la agora daria uma vaga a mais ao half-open atual.
+        if permit.generation != self.generation {
+            return;
+        }
+        // EN: closed has no slots to free, and open issues no permits of its
+        // own generation, so only half-open has work to do.
+        // PT: closed não tem vagas para liberar, e open não emite permissões
+        // da própria geração, então só o half-open tem trabalho.
+        if let State::HalfOpen { admitted, probes } = &mut self.state {
+            // EN: checked only in debug builds; it catches a broken shell
+            // that cancels a permit it already reported.
+            // PT: checado só em build de debug; pega uma casca quebrada que
+            // cancela uma permissão cujo resultado já foi informado.
+            debug_assert!(
+                *admitted > probes.total,
+                "cancel without an in-flight probe"
+            );
+            *admitted -= 1;
+        }
     }
 
     /// A read-only view at `now`.
@@ -232,6 +261,15 @@ impl Breaker {
         outcome: Outcome,
         now: Duration,
     ) -> Option<Transition> {
+        // EN: admitted under a previous phase. Its result says nothing about
+        // the downstream as the CURRENT phase sees it: a slow success from
+        // closed must not count as a half-open probe.
+        // PT: admitida numa fase anterior. O resultado não diz nada sobre o
+        // serviço de baixo do ponto de vista da fase ATUAL: um sucesso lento
+        // do closed não pode contar como sonda do half-open.
+        if permit.generation != self.generation {
+            return None;
+        }
         let slow = now.saturating_sub(permit.started) >= self.cfg.slow_call_duration;
         let failed = outcome == Outcome::Failure;
 
@@ -680,5 +718,97 @@ mod tests {
             call(&mut b, 6000 + i * 10, 5, F);
         }
         assert_eq!(b.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn stale_result_from_closed_is_not_a_probe() {
+        let mut b = Breaker::new(cfg()).unwrap();
+        // EN: a slow call admitted while closed, still in flight...
+        // PT: uma chamada lenta admitida no closed, ainda em voo...
+        let old = b.try_acquire(ms(0)).0.unwrap();
+
+        for i in 0..4 {
+            call(&mut b, 100 + i * 10, 5, F);
+        }
+        // EN: ...while four quick failures open it at 135; half-open at 5135.
+        // PT: ...enquanto quatro falhas rápidas o abrem em 135; half-open em 5135.
+        let p1 = b.try_acquire(ms(5135)).0.unwrap();
+        assert_eq!(b.phase(), Phase::HalfOpen);
+
+        // EN: the old success arrives now and must NOT count as a probe;
+        // in-flight stays 1 (p1 only). Only real probes decide below.
+        // PT: o sucesso velho chega agora e NÃO pode contar como sonda; em
+        // voo continua 1 (só p1). Só as sondas de verdade decidem abaixo.
+        assert_eq!(b.on_result(old, S, ms(5200)), None);
+        assert_eq!(b.snapshot(ms(5200)).half_open_in_flight, 1);
+
+        let p2 = b.try_acquire(ms(5210)).0.expect("one slot still free");
+        b.on_result(p1, F, ms(5300));
+        let tr = b.on_result(p2, F, ms(5310)).unwrap();
+        assert_eq!(tr.to, Phase::Open);
+    }
+
+    #[test]
+    fn stale_result_never_touches_the_closed_window() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+        let stale = Permit {
+            generation: 0,
+            started: ms(0),
+        };
+        b.on_result(p1, S, ms(5400));
+        // EN: closed again, generation 3; a generation-0 failure must not
+        // land in the fresh window.
+        // PT: closed de novo, geração 3; uma falha da geração 0 não pode cair
+        // na janela nova.
+        b.on_result(p2, S, ms(5410));
+        assert_eq!(b.on_result(stale, F, ms(5500)), None);
+        assert_eq!(b.snapshot(ms(5500)).window.total, 0);
+    }
+
+    #[test]
+    fn cancelled_probe_frees_its_slot() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+        assert_eq!(b.try_acquire(ms(5330)).0, Err(Rejected::HalfOpenFull));
+
+        // EN: the caller gave up (timeout, client disconnected).
+        // PT: quem chamou desistiu (timeout, cliente desconectou).
+        b.on_cancel(p1);
+
+        let p3 = b.try_acquire(ms(5340)).0.expect("slot was released");
+        assert_eq!(b.snapshot(ms(5340)).half_open_in_flight, 2);
+        b.on_cancel(p2);
+        b.on_cancel(p3);
+    }
+
+    #[test]
+    fn cancel_records_nothing() {
+        let (mut b, p1) = half_open();
+        b.on_cancel(p1);
+        // EN: still half-open with zero in flight: a cancel neither decides
+        // nor counts as a probe.
+        // PT: continua half-open com zero em voo: cancelar não decide nem
+        // conta como sonda.
+        let s = b.snapshot(ms(5400));
+        assert_eq!((s.phase, s.half_open_in_flight), (Phase::HalfOpen, 0));
+    }
+
+    #[test]
+    fn stale_cancel_is_ignored() {
+        let (mut b, p1) = half_open();
+        let p2 = b.try_acquire(ms(5320)).0.unwrap();
+        let stale = Permit {
+            generation: 0,
+            started: ms(0),
+        };
+        // EN: without the generation check this would free a slot it never
+        // took, leaving 1 in flight and room for a third probe.
+        // PT: sem a checagem de geração isto liberaria uma vaga que nunca
+        // ocupou, deixando 1 em voo e espaço para uma terceira sonda.
+        b.on_cancel(stale);
+        assert_eq!(b.snapshot(ms(5330)).half_open_in_flight, 2);
+        b.on_cancel(p1);
+        b.on_cancel(p2);
     }
 }
