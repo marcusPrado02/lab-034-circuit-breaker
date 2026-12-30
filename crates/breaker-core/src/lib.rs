@@ -5,10 +5,12 @@
 //! chooses, which is what makes the whole lifecycle testable with literal
 //! timestamps.
 //!
+mod breaker;
 mod config;
 mod types;
 mod window;
 
+pub use breaker::Breaker;
 pub use config::{Config, ConfigError};
-pub use types::{Outcome, Permit, Phase, Reason, Rejected, Transition};
+pub use types::{Outcome, Permit, Phase, Reason, Rejected, Snapshot, Transition};
 pub use window::Counts;

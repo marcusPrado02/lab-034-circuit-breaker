@@ -1,4 +1,37 @@
+use crate::window::Counts;
 use std::time::Duration;
+
+/// Read-only view of the breaker at one instant, for observers.
+///
+/// EN — A copy, not a reference: metrics and logs can keep it without
+/// holding any lock on the breaker. `PartialEq` lets a test compare a whole
+/// snapshot with one `assert_eq!`, so a field nobody thought to check still
+/// breaks the test if it changes.
+///
+/// PT — Uma cópia, não uma referência: métricas e logs podem guardá-la sem
+/// segurar lock nenhum do breaker. `PartialEq` deixa um teste comparar um
+/// snapshot inteiro com um único `assert_eq!`, então um campo que ninguém
+/// lembrou de checar ainda quebra o teste se mudar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snapshot {
+    pub phase: Phase,
+    /// EN: instant the current phase was entered.
+    /// PT: instante em que a fase atual começou.
+    pub since: Duration,
+    /// EN: closed-phase window, aggregated at the snapshot instant.
+    /// PT: janela da fase closed, agregada no instante do snapshot.
+    pub window: Counts,
+    /// EN: probes admitted but neither completed nor cancelled yet.
+    /// PT: sondas admitidas que ainda não terminaram nem foram canceladas.
+    pub half_open_in_flight: u32,
+    /// EN: calls rejected since construction; never reset by a transition.
+    /// PT: chamadas rejeitadas desde a criação; nenhuma transição zera.
+    pub rejected: u64,
+    pub generation: u64,
+    /// EN: time left before probing; `Some` only while open.
+    /// PT: tempo que falta para sondar; `Some` só enquanto open.
+    pub retry_after: Option<Duration>,
+}
 
 /// The three phases of a circuit breaker.
 ///
