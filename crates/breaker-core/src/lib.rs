@@ -7,6 +7,10 @@
 //!
 mod breaker;
 mod config;
+// EN: test-only helpers; absent from normal builds.
+// PT: utilitários só de teste; ausentes no build normal.
+#[cfg(test)]
+mod testutil;
 mod types;
 mod window;
 

@@ -811,4 +811,232 @@ mod tests {
         b.on_cancel(p1);
         b.on_cancel(p2);
     }
+
+    /// One sequential call in the scenario: admitted at `at`, or rejected.
+    ///
+    /// EN — `on_acquire` and `on_result` are the phase each call is
+    /// expected to move the breaker to, so the table reads like the design
+    /// prose: "this call opens it", "this call starts probing".
+    ///
+    /// PT — `on_acquire` e `on_result` são a fase para onde cada chamada
+    /// deve levar o breaker, então a tabela se lê como o texto do design:
+    /// "esta chamada abre", "esta chamada começa a sondar".
+    struct Step {
+        at: u64,
+        took: u64,
+        outcome: Outcome,
+        admitted: bool,
+        on_acquire: Option<Phase>,
+        on_result: Option<Phase>,
+    }
+
+    // EN: an admitted call that takes 50ms, well under the slow threshold.
+    // PT: uma chamada admitida que leva 50ms, bem abaixo do limiar de lenta.
+    const fn ok(
+        at: u64,
+        outcome: Outcome,
+        on_acquire: Option<Phase>,
+        on_result: Option<Phase>,
+    ) -> Step {
+        Step {
+            at,
+            took: 50,
+            outcome,
+            admitted: true,
+            on_acquire,
+            on_result,
+        }
+    }
+
+    // EN: a call expected to be refused; outcome and duration are unused.
+    // PT: uma chamada que deve ser recusada; resultado e duração não são usados.
+    const fn rejected(at: u64) -> Step {
+        Step {
+            at,
+            took: 0,
+            outcome: Outcome::Success,
+            admitted: false,
+            on_acquire: None,
+            on_result: None,
+        }
+    }
+
+    #[test]
+    fn full_cycle_with_literal_clock() {
+        use Phase::{Closed, HalfOpen, Open};
+        let steps = [
+            ok(0, S, None, None),
+            ok(100, S, None, None),
+            ok(200, F, None, None),
+            ok(300, F, None, Some(Open)), // 2/4 = 50% at 350 → until 5350
+            rejected(1_000),
+            // EN: 5349 and 5350 side by side pin the strict `<` boundary.
+            // PT: 5349 e 5350 lado a lado fixam a fronteira do `<` estrito.
+            rejected(5_349),
+            ok(5_350, F, Some(HalfOpen), None), // probe 1 of 2
+            ok(5_500, S, None, Some(Open)),     // 1/2 failed = 50% → until 10550
+            rejected(6_000),
+            ok(10_550, S, Some(HalfOpen), None),
+            ok(10_700, S, None, Some(Closed)), // 0/2 failed → closed, window reset
+            ok(11_000, F, None, None),         // 1 call: below minimum
+        ];
+
+        let mut b = Breaker::new(cfg()).unwrap();
+        for (i, s) in steps.iter().enumerate() {
+            let (res, tr) = b.try_acquire(ms(s.at));
+            assert_eq!(
+                tr.map(|t| t.to),
+                s.on_acquire,
+                "step {i}: transition on acquire"
+            );
+            match res {
+                Ok(permit) => {
+                    assert!(s.admitted, "step {i}: admitted but expected rejection");
+                    let tr = b.on_result(permit, s.outcome, ms(s.at + s.took));
+                    assert_eq!(
+                        tr.map(|t| t.to),
+                        s.on_result,
+                        "step {i}: transition on result"
+                    );
+                }
+                Err(r) => assert!(!s.admitted, "step {i}: rejected with {r:?}"),
+            }
+        }
+
+        // EN: `since` is when the last closed began: the result at
+        // 10700 + 50. It does not move on later calls.
+        // PT: `since` é quando o último closed começou: o resultado em
+        // 10700 + 50. Não muda com as chamadas seguintes.
+        let snap = b.snapshot(ms(11_050));
+        assert_eq!(snap.phase, Closed);
+        assert_eq!(snap.generation, 5); // open, half, open, half, closed
+        assert_eq!(snap.rejected, 3);
+        assert_eq!(
+            snap.window,
+            Counts {
+                total: 1,
+                failed: 1,
+                slow: 0
+            }
+        );
+        assert_eq!(snap.since, ms(10_750));
+    }
+
+    // EN: 20k random steps of acquire / result / cancel, out of order, with
+    // three properties checked after every step. The model is the test's
+    // own `in_flight` list: in half-open, the probes it still holds from
+    // the current generation must equal what the breaker reports.
+    // PT: 20 mil passos aleatórios de acquire / result / cancel, fora de
+    // ordem, com três propriedades checadas depois de cada passo. O modelo é
+    // a própria lista `in_flight` do teste: em half-open, as sondas da
+    // geração atual que ela ainda guarda precisam bater com o que o breaker
+    // informa.
+    #[test]
+    fn invariants_hold_under_random_interleavings() {
+        use crate::testutil::{XorShift, seed};
+        let seed = seed("BREAKER_SEED", 0x0034);
+        let mut rng = XorShift(seed);
+
+        let mut b = Breaker::new(Config {
+            permitted_in_half_open: 3,
+            ..cfg()
+        })
+        .unwrap();
+        let mut in_flight: Vec<Permit> = Vec::new();
+        let mut now = Duration::ZERO;
+        let mut last_generation = 0;
+
+        for step in 0..20_000 {
+            now += ms(rng.below(200));
+            match rng.below(10) {
+                0..=3 => {
+                    if let (Ok(p), _) = b.try_acquire(now) {
+                        in_flight.push(p);
+                    }
+                }
+                4..=7 if !in_flight.is_empty() => {
+                    let i = rng.below(in_flight.len() as u64) as usize;
+                    let p = in_flight.swap_remove(i);
+                    let outcome = if rng.below(3) == 0 { F } else { S };
+                    let _ = b.on_result(p, outcome, now);
+                }
+                8 if !in_flight.is_empty() => {
+                    let i = rng.below(in_flight.len() as u64) as usize;
+                    b.on_cancel(in_flight.swap_remove(i));
+                }
+                _ => (),
+            }
+            let s = b.snapshot(now);
+            let ctx = format!("step {step}, rerun with BREAKER_SEED={seed}");
+            assert!(
+                s.generation >= last_generation,
+                "generation went back: {ctx}"
+            );
+            last_generation = s.generation;
+            assert!(
+                s.half_open_in_flight <= 3,
+                "more than N probes in flight: {ctx}"
+            );
+            if s.phase == Phase::HalfOpen {
+                let current = in_flight
+                    .iter()
+                    .filter(|p| p.generation() == s.generation)
+                    .count();
+                assert_eq!(
+                    current as u32, s.half_open_in_flight,
+                    "probe accounting drifted: {ctx}"
+                );
+            }
+        }
+
+        for p in in_flight {
+            b.on_cancel(p);
+        }
+    }
+
+    // EN: the same log applied to two fresh breakers must give the same
+    // history, every return value and snapshot included. Trivial today (no
+    // HashMap, clock or thread in the core); it turns red the day someone
+    // adds one, which is what lets a replicated state machine agree.
+    // PT: o mesmo log aplicado a dois breakers novos precisa dar a mesma
+    // história, incluindo cada retorno e cada snapshot. Trivial hoje (sem
+    // HashMap, relógio nem thread no núcleo); fica vermelho no dia em que
+    // alguém acrescentar um, e é isso que deixa uma máquina de estados
+    // replicada concordar.
+    #[test]
+    fn same_log_same_history() {
+        use crate::testutil::XorShift;
+
+        // EN: `Debug` strings are a cheap way to compare everything, with no
+        // `PartialEq` needed on `Result<Permit, _>`.
+        // PT: strings de `Debug` são um jeito barato de comparar tudo, sem
+        // precisar de `PartialEq` em `Result<Permit, _>`.
+        fn run(seed: u64) -> Vec<String> {
+            let mut rng = XorShift(seed);
+            let mut b = Breaker::new(cfg()).unwrap();
+            let mut in_flight = Vec::new();
+            let mut now = Duration::ZERO;
+            let mut log = Vec::new();
+            for _ in 0..5_000 {
+                now += ms(rng.below(150));
+                if rng.below(2) == 0 {
+                    let (res, tr) = b.try_acquire(now);
+                    log.push(format!("{res:?} {tr:?}"));
+                    if let Ok(p) = res {
+                        in_flight.push(p);
+                    }
+                } else if let Some(p) = in_flight.pop() {
+                    let outcome = if rng.below(2) == 0 { F } else { S };
+                    log.push(format!("{:?}", b.on_result(p, outcome, now)));
+                }
+                log.push(format!("{:?}", b.snapshot(now)));
+            }
+            for p in in_flight {
+                b.on_cancel(p);
+            }
+            log
+        }
+
+        assert_eq!(run(7), run(7));
+    }
 }

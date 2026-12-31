@@ -229,6 +229,11 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // EN: the generator now lives in `testutil`, shared with breaker tests;
+    // `seed` is renamed because this test already has a local `seed`.
+    // PT: o gerador agora mora em `testutil`, dividido com os testes do
+    // breaker; `seed` é renomeado porque este teste já tem um `seed` local.
+    use crate::testutil::{XorShift, seed as seed_from};
     use std::time::Duration;
 
     // EN: fractional seconds read better than from_millis in these tests.
@@ -466,30 +471,6 @@ mod tests {
         }
     }
 
-    /// EN: xorshift64: tiny, deterministic and dependency-free. The same seed
-    /// always yields the same sequence, so any failure can be replayed.
-    /// PT: xorshift64: pequeno, determinístico e sem dependências. A mesma
-    /// seed sempre gera a mesma sequência, então qualquer falha pode ser
-    /// reproduzida.
-    struct XorShift(u64);
-
-    impl XorShift {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-
-        // EN: a number in 0..bound. The modulo bias is irrelevant for a test.
-        // PT: um número em 0..bound. O viés do módulo não importa num teste.
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-    }
-
     // EN: the M1 gate. 10 000 random steps, about 70% records and 30%
     // queries, comparing the ring with the naive model after every query.
     // 250 ms x 8 buckets keeps laps frequent. WINDOW_SEED overrides the seed;
@@ -504,10 +485,7 @@ mod tests {
     // divergir em poucos passos.
     #[test]
     fn ring_matches_naive_reference() {
-        let seed: u64 = std::env::var("WINDOW_SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0x2026_1015);
+        let seed: u64 = seed_from("WINDOW_SEED", 0x2026_1015);
         let mut rng = XorShift(seed);
 
         let width = Duration::from_millis(250);
